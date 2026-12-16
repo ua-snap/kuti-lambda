@@ -70,6 +70,10 @@ FORECAST_DAYS = 3
 GAUGE_MAX_AGE_MINUTES = int(os.environ.get("GAUGE_MAX_AGE_MINUTES", 120))
 GAUGE_MAX_GAP_MINUTES = int(os.environ.get("GAUGE_MAX_GAP_MINUTES", 120))
 
+# A place that already has a row inserted within this many minutes is skipped, so
+# a retry or rerun only fills in the places that failed
+RECENT_RUN_MINUTES = int(os.environ.get("RECENT_RUN_MINUTES", 60))
+
 # Location coordinates (lat, lon) for nearest grid cell lookup
 LOCATIONS = {
     "Craig": {
@@ -176,6 +180,16 @@ def get_gauge_precipitation(place_name: str):
         latest_response.raise_for_status()
         latest_data = latest_response.json()
 
+        # Synoptic returns no stations when the gauge has no observation within
+        # the "within" window (e.g., the gauge is offline or reporting late)
+        if not latest_data.get("STATION"):
+            summary = latest_data.get("SUMMARY", {})
+            logger.error(
+                f"No recent observation for {gauge_id} within {GAUGE_MAX_AGE_MINUTES} "
+                f"minutes (Synoptic: {summary.get('RESPONSE_MESSAGE', 'no message')})"
+            )
+            return None
+
         # Extract current precipitation
         latest_ob = latest_data["STATION"][0]["OBSERVATIONS"][
             f"{location_info['var']}_value_1"
@@ -220,6 +234,14 @@ def get_gauge_precipitation(place_name: str):
         )
         timeseries_response.raise_for_status()
         timeseries_data = timeseries_response.json()
+
+        if not timeseries_data.get("STATION"):
+            summary = timeseries_data.get("SUMMARY", {})
+            logger.error(
+                f"No antecedent observations returned for {gauge_id} "
+                f"(Synoptic: {summary.get('RESPONSE_MESSAGE', 'no message')})"
+            )
+            return None
 
         timeseries_obs = timeseries_data["STATION"][0]["OBSERVATIONS"]
 
@@ -999,6 +1021,27 @@ def get_place_id(place_name: str) -> int:
     return place_ids.get(place_name, None)
 
 
+def get_recently_completed_places(places: list[str], since: datetime) -> set[str]:
+    """
+    Return the places in `places` that already have a row with ts at or after `since`.
+    """
+    placeholders = ", ".join(["%s"] * len(places))
+    sql = f"""
+    SELECT DISTINCT place_name FROM landslide_risk
+    WHERE ts >= %s AND place_name IN ({placeholders})
+    """
+
+    conn = pg8000.connect(
+        host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, (since, *places))
+            return {row[0] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
 def lambda_handler(event, context):
     places_to_run = get_places_from_event(event)
 
@@ -1013,6 +1056,28 @@ def lambda_handler(event, context):
         raise ValueError(f"Unknown places provided in event: {unknown_places}")
 
     now = datetime.now(alaska_tz)
+
+    # Skip places that already completed recently (e.g., when this is a retry after
+    # another place failed) so they don't get duplicate rows
+    recent_since = now - timedelta(minutes=RECENT_RUN_MINUTES)
+    recently_completed = get_recently_completed_places(places_to_run, recent_since)
+    if recently_completed:
+        logger.info(
+            f"Skipping places with a row in the last {RECENT_RUN_MINUTES} minutes: "
+            f"{sorted(recently_completed)}"
+        )
+    skipped_places = [p for p in places_to_run if p in recently_completed]
+    places_to_run = [p for p in places_to_run if p not in recently_completed]
+
+    if not places_to_run:
+        logger.info("All places already completed recently, nothing to do.")
+        return {
+            "status": "skipped",
+            "places_processed": [],
+            "places_failed": [],
+            "places_skipped": skipped_places,
+            "timestamp": now.isoformat(),
+        }
 
     # ECMWF initialization times are in UTC. Before noon Alaska time, use the 00z run
     # for the Alaska date, otherwise use the 12z run. The chosen run is always at least
@@ -1077,87 +1142,32 @@ def lambda_handler(event, context):
         raise RuntimeError("No ECMWF forecast data available")
 
     # Gather gauge data and calculate forecast blocks for every place before writing
-    # anything, so a failure for one place doesn't leave the other places inserted
+    # anything. A place that fails is skipped so the places that succeeded can still
+    # be inserted and shown on the website.
     rows = []
+    succeeded_places = []
+    failed_places = []
     for place_name in places_to_run:
         logger.info(f"Processing {place_name}...")
-
-        # Get real-time gauge precipitation data
-        gauge_data = get_gauge_precipitation(place_name)
-
-        if gauge_data is None:
-            logger.error(
-                f"No Synoptic gauge data available for {place_name}, aborting processing."
-            )
-            raise RuntimeError(
-                f"No Synoptic gauge data available for {place_name}"
-            )
-
-        realtime_rainfall_mm = gauge_data["current_precip_mm"]
-        realtime_antecedent = gauge_data["antecedent_precip_mm"]
-        gauge_id = LOCATIONS[place_name]["gauge_id"]
-        realtime_threshold_upper = landslide_threshold(realtime_antecedent)
-        realtime_risk_level = landslide_risk(
-            realtime_rainfall_mm, realtime_threshold_upper
-        )
-
-        # Calculate forecast blocks for this location
-        forecast_blocks = None
-
-        if place_name in forecast_data:
-            current_location_forecast = forecast_data[place_name]
-
-            # Get historical data for this location if available
-            current_location_historical = None
-            if historical_data and place_name in historical_data:
-                current_location_historical = historical_data[place_name]
-
-            blocks_array = calculate_forecast_blocks(
-                current_location_forecast, current_location_historical
-            )
-
-            # Calculate current forecast hour based on time since initialization
-            hours_since_init = (now - forecast_time).total_seconds() / 3600
-            current_forecast_hour = math.ceil(hours_since_init / 3) * 3
-
-            # Filter to blocks from the one containing the current time
-            # through the end of the forecast window
-            rolling_72hr_blocks = [
-                block
-                for block in blocks_array
-                if block["forecast_hour"] >= current_forecast_hour
-            ]
-
-            logger.info(
-                f"Rolling forecast window: {len(rolling_72hr_blocks)} windows from hour {current_forecast_hour}"
-            )
-            if rolling_72hr_blocks:
-                logger.info(
-                    f"First window: hour {rolling_72hr_blocks[0]['forecast_hour']} ending at {rolling_72hr_blocks[0]['timestamp']}"
+        try:
+            rows.append(
+                build_place_row(
+                    place_name,
+                    now,
+                    forecast_time,
+                    expires_at_str,
+                    forecast_data,
+                    historical_data,
                 )
-                logger.info(
-                    f"Last window: hour {rolling_72hr_blocks[-1]['forecast_hour']} ending at {rolling_72hr_blocks[-1]['timestamp']}"
-                )
-
-            # Convert to JSON string for PSQL JSONB column
-            forecast_blocks = json.dumps(rolling_72hr_blocks)
-        place_id = get_place_id(place_name)
-
-        rows.append(
-            (
-                now,
-                place_name,
-                place_id,
-                expires_at_str,
-                realtime_rainfall_mm,
-                realtime_threshold_upper,
-                realtime_risk_level,
-                gauge_id,
-                realtime_antecedent,
-                ANTECEDENT_PERIOD,
-                forecast_blocks,
             )
-        )
+            succeeded_places.append(place_name)
+        except Exception as e:
+            logger.exception(f"Failed to process {place_name}, skipping it: {e}")
+            failed_places.append(place_name)
+
+    if not rows:
+        logger.error(f"No places could be processed: {failed_places}")
+        raise RuntimeError(f"No places could be processed: {failed_places}")
 
     sql = """
     INSERT INTO landslide_risk (
@@ -1179,26 +1189,117 @@ def lambda_handler(event, context):
     )
 
     try:
-        # Insert all places in a single transaction so either every place is
-        # written or none are, which avoids duplicate rows when Lambda retries
+        # Insert all successful places in a single transaction so either every
+        # one of them is written or none are
         with conn.cursor() as cur:
             for row in rows:
                 cur.execute(sql, row)
         conn.commit()
-
-        logger.info(f"Successfully inserted rows for {places_to_run}")
-
-        return {
-            "status": "ok",
-            "places_processed": places_to_run,
-            "timestamp": now.isoformat(),
-            "forecast_available": forecast_data is not None,
-        }
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+    logger.info(f"Successfully inserted rows for {succeeded_places}")
+
+    # Raise after committing the successful places so the run counts as an error
+    # and Lambda retries it. The retry skips the places inserted above (they now
+    # have a recent row) and only tries the failed places again.
+    if failed_places:
+        logger.error(
+            f"Partial run: inserted {succeeded_places}, failed {failed_places}"
+        )
+        raise RuntimeError(
+            f"Partial run: inserted {succeeded_places}, failed {failed_places}"
+        )
+
+    return {
+        "status": "ok",
+        "places_processed": succeeded_places,
+        "places_failed": [],
+        "places_skipped": skipped_places,
+        "timestamp": now.isoformat(),
+        "forecast_available": forecast_data is not None,
+    }
+
+
+def build_place_row(
+    place_name, now, forecast_time, expires_at_str, forecast_data, historical_data
+):
+    """
+    Build the landslide_risk row for one place. Raises if the place's data is
+    unavailable so the caller can skip it.
+    """
+    # Get real-time gauge precipitation data
+    gauge_data = get_gauge_precipitation(place_name)
+
+    if gauge_data is None:
+        raise RuntimeError(f"No Synoptic gauge data available for {place_name}")
+
+    realtime_rainfall_mm = gauge_data["current_precip_mm"]
+    realtime_antecedent = gauge_data["antecedent_precip_mm"]
+    gauge_id = LOCATIONS[place_name]["gauge_id"]
+    realtime_threshold_upper = landslide_threshold(realtime_antecedent)
+    realtime_risk_level = landslide_risk(
+        realtime_rainfall_mm, realtime_threshold_upper
+    )
+
+    # Calculate forecast blocks for this location
+    forecast_blocks = None
+
+    if place_name in forecast_data:
+        current_location_forecast = forecast_data[place_name]
+
+        # Get historical data for this location if available
+        current_location_historical = None
+        if historical_data and place_name in historical_data:
+            current_location_historical = historical_data[place_name]
+
+        blocks_array = calculate_forecast_blocks(
+            current_location_forecast, current_location_historical
+        )
+
+        # Calculate current forecast hour based on time since initialization
+        hours_since_init = (now - forecast_time).total_seconds() / 3600
+        current_forecast_hour = math.ceil(hours_since_init / 3) * 3
+
+        # Filter to blocks from the one containing the current time
+        # through the end of the forecast window
+        rolling_72hr_blocks = [
+            block
+            for block in blocks_array
+            if block["forecast_hour"] >= current_forecast_hour
+        ]
+
+        logger.info(
+            f"Rolling forecast window: {len(rolling_72hr_blocks)} windows from hour {current_forecast_hour}"
+        )
+        if rolling_72hr_blocks:
+            logger.info(
+                f"First window: hour {rolling_72hr_blocks[0]['forecast_hour']} ending at {rolling_72hr_blocks[0]['timestamp']}"
+            )
+            logger.info(
+                f"Last window: hour {rolling_72hr_blocks[-1]['forecast_hour']} ending at {rolling_72hr_blocks[-1]['timestamp']}"
+            )
+
+        # Convert to JSON string for PSQL JSONB column
+        forecast_blocks = json.dumps(rolling_72hr_blocks)
+    place_id = get_place_id(place_name)
+
+    return (
+        now,
+        place_name,
+        place_id,
+        expires_at_str,
+        realtime_rainfall_mm,
+        realtime_threshold_upper,
+        realtime_risk_level,
+        gauge_id,
+        realtime_antecedent,
+        ANTECEDENT_PERIOD,
+        forecast_blocks,
+    )
 
 
 if __name__ == "__main__":
